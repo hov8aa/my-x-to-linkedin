@@ -1,8 +1,8 @@
 name: X to LinkedIn
 
 on:
-  # Started by scripts/dispatch.sh. GitHub's schedule trigger is not used:
-  # it drops runs and leaves nothing in the Actions tab.
+  schedule:
+    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:

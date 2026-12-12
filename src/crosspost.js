@@ -28,8 +28,11 @@ async function fxGet(path, isValid, attempts = 4) {
   }
 }
 
+// with_replies=1: the plain timeline has returned 500/404 for every account since
+// 2026-12-10 (FxEmbed issue #2850), while the with-replies timeline still works.
+// Replies are skipped later by skipReason, so including them changes nothing else.
 async function fetchRecentPosts() {
-  const body = await fxGet(`/profile/${HANDLE}/statuses?count=20`, (b) => b.results?.length > 0);
+  const body = await fxGet(`/profile/${HANDLE}/statuses?count=20&with_replies=1`, (b) => b.results?.length > 0);
   return body.results;
 }
 

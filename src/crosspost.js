@@ -40,13 +40,38 @@ async function fetchPost(id) {
 
 const isOwnPost = (t) => t.author?.screen_name?.toLowerCase() === HANDLE && !t.reposted_by;
 
+// Quotes, polls and videos are cross-posted. Only replies and empty posts are skipped
+// (reposts are already filtered out by isOwnPost).
 function skipReason(t) {
-  if (t.quote) return "quote";
   if (t.replying_to) return "reply";
-  if (t.poll) return "poll";
-  if (t.media?.all?.some((m) => m.type !== "photo")) return "has video/gif";
-  if (!t.text?.trim() && !t.media?.photos?.length) return "empty";
+  if (!t.text?.trim() && !t.media?.all?.length && !t.quote && !t.poll) return "empty";
   return null;
+}
+
+// Extra lines appended after the post text, so the LinkedIn post still makes sense.
+function postSuffix(t, { videoFailed = false } = {}) {
+  const parts = [];
+  if (t.poll?.choices?.length) {
+    parts.push(`📊 Poll on X:\n${t.poll.choices.map((c) => `• ${c.label}`).join("\n")}\nVote here: ${t.url}`);
+  }
+  if (t.quote) {
+    const who = t.quote.author?.screen_name ? ` @${t.quote.author.screen_name}` : "";
+    parts.push(t.quote.url ? `↪ Quoting${who}: ${t.quote.url}` : "↪ Quoted post is no longer available");
+  }
+  if (videoFailed) parts.push(`🎥 Watch the video on X: ${t.url}`);
+  return parts.length ? `\n\n${parts.join("\n\n")}` : "";
+}
+
+// First playable MP4 (H.264) of the post's first video or GIF, smallest-to-best within LinkedIn's limit.
+const LINKEDIN_VIDEO_MAX_BYTES = 500 * 1024 * 1024;
+function pickVideo(t) {
+  const v = t.media?.videos?.[0];
+  if (!v) return null;
+  const mp4s = (v.formats ?? [])
+    .filter((f) => f.container === "mp4" && (!f.codec || f.codec === "h264") && f.url)
+    .filter((f) => !f.size || f.size <= LINKEDIN_VIDEO_MAX_BYTES)
+    .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
+  return { url: mp4s[0]?.url ?? v.url, video: v };
 }
 
 // ---------- LinkedIn ----------
@@ -93,8 +118,37 @@ async function uploadAsset(kind, bytes) {
   return urn;
 }
 
-async function waitUntilAvailable(kind, urn) {
-  for (let i = 0; i < 30; i++) {
+// Multipart upload: LinkedIn returns one upload URL per byte range; each part's ETag
+// must be sent back, in order, to finalize.
+async function uploadVideo(bytes) {
+  const init = await linkedinOk("POST", "/rest/videos?action=initializeUpload", {
+    initializeUploadRequest: {
+      owner: LINKEDIN_AUTHOR,
+      fileSizeBytes: bytes.length,
+      uploadCaptions: false,
+      uploadThumbnail: false,
+    },
+  });
+  const { value } = await init.json();
+  const etags = [];
+  for (const part of value.uploadInstructions) {
+    const res = await fetch(part.uploadUrl, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: bytes.subarray(part.firstByte, part.lastByte + 1),
+    });
+    if (!res.ok) throw new Error(`LinkedIn video part upload failed: ${res.status} ${await res.text()}`);
+    etags.push(res.headers.get("etag"));
+  }
+  await linkedinOk("POST", "/rest/videos?action=finalizeUpload", {
+    finalizeUploadRequest: { video: value.video, uploadToken: value.uploadToken ?? "", uploadedPartIds: etags },
+  });
+  await waitUntilAvailable("videos", value.video, 90);
+  return value.video;
+}
+
+async function waitUntilAvailable(kind, urn, tries = 30) {
+  for (let i = 0; i < tries; i++) {
     const res = await linkedin("GET", `/rest/${kind}/${encodeURIComponent(urn)}`);
     // Member apps can't always read assets back; give LinkedIn a moment and post anyway.
     if (res.status === 403) return sleep(5000);
@@ -121,14 +175,20 @@ async function createPost(commentary, media) {
 }
 
 // LinkedIn's "little text" format drops everything after an unescaped reserved character.
-function toCommentary(text) {
+const escapeLittle = (s) => [...s].map((ch) => (/[\\|{}@[\]()<>#*_~]/.test(ch) ? `\\${ch}` : ch)).join("");
+
+// The suffix (poll, quote, video link) is always kept; the post text is cut to make room
+// so the whole thing fits in 3,000 characters.
+function toCommentary(text, suffix = "") {
+  const tail = escapeLittle(suffix);
+  const budget = LINKEDIN_MAX_CHARS - tail.length;
   let out = "";
   for (const ch of text.trim()) {
-    const escaped = /[\\|{}@[\]()<>#*_~]/.test(ch) ? `\\${ch}` : ch;
-    if (out.length + escaped.length > LINKEDIN_MAX_CHARS - 1) return `${out}…`;
+    const escaped = escapeLittle(ch);
+    if (out.length + escaped.length > budget - 1) return `${out}…${tail}`;
     out += escaped;
   }
-  return out;
+  return `${out}${tail}`.trim();
 }
 
 function isLowercase(caption) {
@@ -207,7 +267,11 @@ async function imagesToPdf(images) {
 // ---------- Cross-posting ----------
 
 async function crosspost(t, { title } = {}) {
-  const commentary = toCommentary(t.text ?? "");
+  // A post with a video (or GIF) carries the video; LinkedIn can't mix a video with photos.
+  const picked = pickVideo(t);
+  if (picked) return crosspostVideo(t, picked);
+
+  const commentary = toCommentary(t.text ?? "", postSuffix(t));
   const photos = t.media?.photos ?? [];
   const images = await Promise.all(photos.map((p) => download(p.url)));
   if (images.length > 1) {
@@ -234,6 +298,29 @@ async function crosspost(t, { title } = {}) {
   } else if (images.length > 1) {
     media = { id: await uploadAsset("documents", await imagesToPdf(images)), title };
   }
+  const postId = await createPost(commentary, media);
+  console.log(`Posted ${t.url} -> https://www.linkedin.com/feed/update/${postId}`);
+}
+
+// If the video can't be moved to LinkedIn (too short, too big, processing failed),
+// the post still goes out as text with a link to watch it on X.
+async function crosspostVideo(t, { url, video }) {
+  if (DRY_RUN) {
+    console.log(`\n[dry run] ${t.url}`);
+    const commentary = toCommentary(t.text ?? "", postSuffix(t));
+    console.log(`  LinkedIn text (${commentary.length} chars):\n    ${commentary.replace(/\n/g, "\n    ")}`);
+    console.log(`  + ${video.type} (${video.width}x${video.height}, ${video.duration ?? "?"}s) from ${url}`);
+    return;
+  }
+
+  let media;
+  try {
+    media = { id: await uploadVideo(await download(url)) };
+  } catch (err) {
+    if (/token is invalid or expired/.test(err.message)) throw err;
+    console.log(`Video upload failed (${err.message}); posting with a link to X instead.`);
+  }
+  const commentary = toCommentary(t.text ?? "", postSuffix(t, { videoFailed: !media }));
   const postId = await createPost(commentary, media);
   console.log(`Posted ${t.url} -> https://www.linkedin.com/feed/update/${postId}`);
 }
@@ -273,6 +360,13 @@ async function main() {
 
   const state = await loadState();
   let posted = 0;
+
+  // GitHub turns off scheduled workflows in a public repo after 60 days with no commits.
+  // Touching state.json every 30 days keeps the schedule alive during quiet stretches.
+  if (Date.now() - Date.parse(state.keepaliveAt ?? 0) > 30 * 86_400_000) {
+    state.keepaliveAt = new Date().toISOString();
+    await saveState(state);
+  }
 
   // Hand-picked older posts: { "tweetId": "...", "at": "<ISO time>", "title"?: "PDF title" }
   for (const item of [...(state.scheduled ?? [])]) {

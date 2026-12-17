@@ -58,7 +58,8 @@ function postSuffix(t, { videoFailed = false } = {}) {
     parts.push(`📊 Poll on X:\n${t.poll.choices.map((c) => `• ${c.label}`).join("\n")}\nVote here: ${t.url}`);
   }
   if (t.quote) {
-    const who = t.quote.author?.screen_name ? ` @${t.quote.author.screen_name}` : "";
+    const handle = t.quote.author?.screen_name;
+    const who = handle?.toLowerCase() === HANDLE ? " my earlier post" : handle ? ` @${handle}` : "";
     parts.push(t.quote.url ? `↪ Quoting${who}: ${t.quote.url}` : "↪ Quoted post is no longer available");
   }
   if (videoFailed) parts.push(`🎥 Watch the video on X: ${t.url}`);

@@ -52,7 +52,8 @@ function skipReason(t) {
 }
 
 // Extra lines appended after the post text, so the LinkedIn post still makes sense.
-function postSuffix(t, { videoFailed = false } = {}) {
+// quoteDesc: optional one-line AI description of the quoted post ("on ..."), see describeQuote.
+function postSuffix(t, { videoFailed = false, quoteDesc = null } = {}) {
   const parts = [];
   if (t.poll?.choices?.length) {
     parts.push(`📊 Poll on X:\n${t.poll.choices.map((c) => `• ${c.label}`).join("\n")}\nVote here: ${t.url}`);
@@ -60,7 +61,9 @@ function postSuffix(t, { videoFailed = false } = {}) {
   if (t.quote) {
     const handle = t.quote.author?.screen_name;
     const who = handle?.toLowerCase() === HANDLE ? " my earlier post" : handle ? ` @${handle}` : "";
-    parts.push(t.quote.url ? `↪ Quoting${who}: ${t.quote.url}` : "↪ Quoted post is no longer available");
+    if (!t.quote.url) parts.push("↪ Quoted post is no longer available");
+    else if (quoteDesc) parts.push(`↪ Quoting${who}, ${quoteDesc}\n${t.quote.url}`);
+    else parts.push(`↪ Quoting${who}: ${t.quote.url}`);
   }
   if (videoFailed) parts.push(`🎥 Watch the video on X: ${t.url}`);
   return parts.length ? `\n\n${parts.join("\n\n")}` : "";
@@ -206,13 +209,55 @@ function captionTitle(caption) {
   return firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine;
 }
 
+// xAI if XAI_API_KEY is set, else OpenAI if OPENAI_API_KEY is set, else no AI.
+function aiProvider(modelOverride) {
+  if (env.XAI_API_KEY) return { url: "https://api.x.ai/v1/chat/completions", key: env.XAI_API_KEY, model: modelOverride || "grok-4.3" };
+  if (env.OPENAI_API_KEY) return { url: "https://api.openai.com/v1/chat/completions", key: env.OPENAI_API_KEY, model: modelOverride || "gpt-5.4-mini" };
+  return null;
+}
+
+const QUOTE_PROMPT = `You describe a quoted X post in one short line for a LinkedIn cross-post.
+Rules:
+- Start with the word "on" and describe what the quoted post is about, e.g. "on why slow and steady wins in building a business".
+- At most 18 words. One line. No quotes, hashtags, emojis, links or @handles.
+- Neutral and descriptive: never first person (no I, me, my, we), no opinions, no praise, no verdict on whether the post is right.
+- If the post is sarcastic or ironic, describe its topic, not its literal claim.
+Reply with the line only.`;
+
+// One-line AI description of the quoted post, or null (no key, no text, or anything off).
+// The post always goes out; without a description the quote line keeps its plain form.
+async function describeQuote(t) {
+  const q = t.quote;
+  const provider = aiProvider(env.QUOTE_MODEL);
+  if (!q?.url || !q.text?.trim() || !provider) return null;
+  try {
+    const res = await fetch(provider.url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${provider.key}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: provider.model,
+        messages: [
+          { role: "system", content: QUOTE_PROMPT },
+          { role: "user", content: `Quoted post by @${q.author?.screen_name ?? "unknown"}:\n${q.text.trim()}` },
+        ],
+      }),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    let line = (await res.json()).choices?.[0]?.message?.content?.trim() ?? "";
+    line = line.replace(/^["'“”]+|["'“”.]+$/g, "").trim();
+    if (!/^on\s/i.test(line) || line.includes("\n") || line.length > 160 || /\b(I|me|my|we)\b/.test(line)) {
+      throw new Error(`unusable description: ${line}`);
+    }
+    return line.charAt(0).toLowerCase() + line.slice(1);
+  } catch (err) {
+    console.log(`Quote description failed (${err.message}); using the plain quote line.`);
+    return null;
+  }
+}
+
 async function documentTitle(caption, photos) {
   const fallback = captionTitle(caption);
-  const provider = env.XAI_API_KEY
-    ? { url: "https://api.x.ai/v1/chat/completions", key: env.XAI_API_KEY, model: env.TITLE_MODEL || "grok-4.3" }
-    : env.OPENAI_API_KEY
-      ? { url: "https://api.openai.com/v1/chat/completions", key: env.OPENAI_API_KEY, model: env.TITLE_MODEL || "gpt-5.4-mini" }
-      : null;
+  const provider = aiProvider(env.TITLE_MODEL);
   if (!provider) return fallback;
 
   try {
@@ -273,9 +318,10 @@ async function imagesToPdf(images) {
 async function crosspost(t, { title } = {}) {
   // A post with a video (or GIF) carries the video; LinkedIn can't mix a video with photos.
   const picked = pickVideo(t);
-  if (picked) return crosspostVideo(t, picked);
+  const quoteDesc = await describeQuote(t);
+  if (picked) return crosspostVideo(t, picked, quoteDesc);
 
-  const commentary = toCommentary(t.text ?? "", postSuffix(t));
+  const commentary = toCommentary(t.text ?? "", postSuffix(t, { quoteDesc }));
   const photos = t.media?.photos ?? [];
   const images = await Promise.all(photos.map((p) => download(p.url)));
   if (images.length > 1) {
@@ -308,10 +354,10 @@ async function crosspost(t, { title } = {}) {
 
 // If the video can't be moved to LinkedIn (too short, too big, processing failed),
 // the post still goes out as text with a link to watch it on X.
-async function crosspostVideo(t, { url, video }) {
+async function crosspostVideo(t, { url, video }, quoteDesc = null) {
   if (DRY_RUN) {
     console.log(`\n[dry run] ${t.url}`);
-    const commentary = toCommentary(t.text ?? "", postSuffix(t));
+    const commentary = toCommentary(t.text ?? "", postSuffix(t, { quoteDesc }));
     console.log(`  LinkedIn text (${commentary.length} chars):\n    ${commentary.replace(/\n/g, "\n    ")}`);
     console.log(`  + ${video.type} (${video.width}x${video.height}, ${video.duration ?? "?"}s) from ${url}`);
     return;
@@ -324,7 +370,7 @@ async function crosspostVideo(t, { url, video }) {
     if (/token is invalid or expired/.test(err.message)) throw err;
     console.log(`Video upload failed (${err.message}); posting with a link to X instead.`);
   }
-  const commentary = toCommentary(t.text ?? "", postSuffix(t, { videoFailed: !media }));
+  const commentary = toCommentary(t.text ?? "", postSuffix(t, { videoFailed: !media, quoteDesc }));
   const postId = await createPost(commentary, media);
   console.log(`Posted ${t.url} -> https://www.linkedin.com/feed/update/${postId}`);
 }
